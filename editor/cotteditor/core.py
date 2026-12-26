@@ -1148,7 +1148,7 @@ def build_titans(gd, titans_list, repl, log, project=None):
         script = titansmod.clone(script,ammo[0],alias,{})
         new_groups[alias] = list(dict.fromkeys(r for n in ammo for r in groups[custom.get(n,n)]))
     repl[titansmod.SCRIPT] = titansmod.add_lua_helpers(script, fighttree.HELPERS+(
-        customtitan.shot_helpers() if launchers else "")+"".join(customtitan.shot_script(t, {x["name"]: x for x in titans_list}) for t in launchers))
+        customtitan.shot_helpers() if launchers else "")+"".join(customtitan.shot_script(t, {x["name"]: x for x in titans_list}, gd) for t in launchers))
     # fight trees hard-code some species values (HP given on jack, Battler's 3 special shots); make them read the
     # titan's own template values (unchanged for the game's own titans)
     for e in gd.rcf.entries:

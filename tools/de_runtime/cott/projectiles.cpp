@@ -16,10 +16,12 @@
 #include <cstdlib>
 #include <atomic>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 extern "C" PPC_FUNC(__imp__sub_82142338);  // CPhysicsBehaviour::Teleport(this, vector by value in r4/r5)
 extern "C" PPC_FUNC(__imp__sub_8212E378);  // Lua CProjectileLauncherBehaviour::SetProjectileLinearLaunchSpeed(this, f1)
+extern "C" PPC_FUNC(__imp__sub_8212F238);  // CProjectileLauncherBehaviour::LoadProjectile(this)
 extern "C" PPC_FUNC(__imp__sub_820B6F50);  // CRadialFloorEffectAction: spawn (this; +8 its track, +36 the centre)
 extern "C" PPC_FUNC(__imp__sub_820AC990);  // floor effects: where (action, actor, out position) -> effectTarget used
 extern "C" PPC_FUNC(__imp__sub_82139328);  // Lua CTargetingBehaviour::SetMaxTargetingTurnRate(this, f1)
@@ -62,6 +64,20 @@ namespace
     {
         return a >= 0x40000000u && a < 0xBFFF0000u && (a & 3) == 0;
     }
+
+    // A custom titan's projectiles, by the kind (Fire number's "a") each was made as (sub_8212F238 below).
+    struct Pooled
+    {
+        uint32_t actor;
+        int kind;
+        uint64_t fired;
+    };
+    std::mutex g_poolMutex;
+    std::unordered_map<uint32_t, std::vector<Pooled>> g_pools;
+    uint32_t g_nextPool = 0;             // the pool the next shot comes from, and its kind
+    int g_nextKind = 0;
+    size_t g_nextRoom = 5;               // how many of that kind may be live (customtitan.live_shots)
+    uint64_t g_shotCount = 0;
 
     std::atomic<uint32_t> g_lockLauncher{0};
 
@@ -166,7 +182,7 @@ PPC_FUNC(sub_82142338)
 // (SetProjectileLinearLaunchSpeed), +324 lob arc (SetProjectileLaunchLobArc), +336 seconds a shot stays active,
 // +340 flags (0x80 track ground, 0x40 stop on dealing damage). Lua has no setter for type / lifetime / flags, so
 // SetProjectileLinearLaunchSpeed(-(1e6 + code * 1000 + value)) is a command: code 1 type, 2 track ground (0/1),
-// 3 stop on damage (0/1), 4 lifetime in tenths of a second, 10 this launcher is the lock-on one, 11 empty its locked-
+// 3 stop on damage (0/1), 4 lifetime in tenths of a second, 5 the kind of projectile fired next, 6 how many of it may be live, 10 this launcher is the lock-on one, 11 empty its locked-
 // target list, 12 cancel the lock phase (lock-on special, §50). Any other value goes to the game.
 PPC_FUNC(sub_8212E378)
 {
@@ -182,6 +198,19 @@ PPC_FUNC(sub_8212E378)
         case 2: StoreBE8(L + 340, uint8_t((LoadBE8(L + 340) & ~0x80) | (value ? 0x80 : 0))); break;
         case 3: StoreBE8(L + 340, uint8_t((LoadBE8(L + 340) & ~0x40) | (value ? 0x40 : 0))); break;
         case 4: StoreBE32(L + 336, Bits(value / 10.0f)); break;
+        case 5:
+        {
+            std::lock_guard<std::mutex> guard(g_poolMutex);
+            g_nextPool = LoadBE32(L + 288);
+            g_nextKind = value;
+            break;
+        }
+        case 6:
+        {
+            std::lock_guard<std::mutex> guard(g_poolMutex);
+            g_nextRoom = size_t(value > 0 ? value : 1);
+            break;
+        }
         case 10: g_lockLauncher.store(L); break;   // the lock-on launcher (customtitan LOCK_HELPERS)
         case 11: cott::projectiles::ClearLocks(); break;
         case 13: cott::projectiles::ForgetLocks(); break;   // the lock-on special is over
@@ -194,6 +223,77 @@ PPC_FUNC(sub_8212E378)
         return;
     }
     __imp__sub_8212E378(ctx, base);
+}
+
+// The launcher's pool (+12 / +16 / +20 its projectiles: begin, end, capacity = num_projectiles; +28 counter) makes a
+// projectile per shot until it is full, then fires them again in turn, whatever projectile was asked for. A custom titan
+// may fire several kinds: its pool has room for what its attacks fire of each, and a shot reuses the oldest one of its own kind.
+// (The pool's own function, sub_8212EE60, is only called from here; the runtime's snipe_colors.cpp already hooks it.)
+PPC_FUNC(sub_8212F238)
+{
+    uint32_t launcher = ctx.r3.u32, pool = LoadBE32(launcher + 288);
+    int kind = 0;
+    size_t room = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_poolMutex);
+        if (pool == g_nextPool)
+        {
+            kind = g_nextKind;
+            room = g_nextRoom;
+        }
+        g_nextPool = 0;
+        if (Guest(pool) && LoadBE32(pool + 12) == LoadBE32(pool + 16))
+            g_pools.erase(pool);         // an empty pool: whatever had this address before is gone
+    }
+    if (!kind || !Guest(pool))
+    {
+        __imp__sub_8212F238(ctx, base);
+        return;
+    }
+    uint32_t begin = LoadBE32(pool + 12), end = LoadBE32(pool + 16), capacity = LoadBE32(pool + 20);
+    uint32_t size = (end - begin) / 4, reuse = size;
+    {
+        std::lock_guard<std::mutex> guard(g_poolMutex);
+        auto& known = g_pools[pool];
+        uint64_t oldest = ~0ull;
+        size_t same = 0;
+        for (uint32_t i = 0; i < size; i++)
+            for (const Pooled& p : known)
+                if (p.actor == LoadBE32(begin + 4 * i) && p.kind == kind)
+                {
+                    same++;
+                    if (p.fired < oldest)
+                        oldest = p.fired, reuse = i;
+                }
+        if (same < room && end != capacity)
+            reuse = size;                // room for one more of this kind
+    }
+    if (reuse < size)
+    {
+        // The game's own reuse, of this one: its test for a full pool is end == capacity, its pick ++counter % size.
+        StoreBE32(pool + 20, end);
+        StoreBE32(pool + 28, reuse + size - 1);
+    }
+    __imp__sub_8212F238(ctx, base);
+    if (reuse < size)
+        StoreBE32(pool + 20, capacity);
+    uint32_t actor = LoadBE32(launcher + 292);       // the loaded projectile
+    std::lock_guard<std::mutex> guard(g_poolMutex);
+    auto& known = g_pools[pool];
+    bool found = false;
+    for (Pooled& p : known)
+        if (p.actor == actor)
+        {
+            p.fired = ++g_shotCount;
+            found = true;
+            if (reuse == size && end != capacity)
+                p.kind = kind;           // a new projectile at a dead one's address
+        }
+    if (!found)
+        known.push_back({ actor, kind, ++g_shotCount });
+    if (std::getenv("COTT_PROJ_LOG"))
+        Log("[cott] pool %08X kind %d: %s projectile %08X (%u of %u)", pool, kind, reuse < size ? "reused" : "made",
+            actor, (LoadBE32(pool + 16) - begin) / 4, (capacity - begin) / 4);
 }
 
 uint32_t cott::projectiles::LockCount()

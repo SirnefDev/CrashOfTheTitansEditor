@@ -278,8 +278,10 @@ def launcher(t,gd,fields):
         prefix+"projectile_gameobject":".:_Templates:Weapons:Projectile:"+identifier(t),
         prefix+"projectile_can_track_ground_state":False,
         prefix+"projectile_stop_on_deal_damage_state":True,
-        # This is the live projectile pool, not the number fired by one event.
-        prefix+"num_projectiles_number":5,
+        # This is the live projectile pool, not the number fired by one event: room for every kind of projectile
+        # the titan fires (the runtime reuses only those of the kind being fired).
+        prefix+"num_projectiles_number":float(sum(live_shots(t["custom_rig"],n)
+                                                  for n in shots(t["custom_rig"])) or POOL),
         # A held shot (Shot delay) must still be alive when it flies.
         prefix+"num_seconds_projectile_is_active_number":5.+max(
             [shot_settings(e)["delay"] for e in shot_events(t["custom_rig"])],default=0.),
@@ -298,6 +300,14 @@ SHOT_DEFAULTS = dict(launch_custom=False,center=[0.,1.6,-1.2],rotation=[0.,0.,0.
 # The shot's own physics, overriding its projectile's (None = the projectile's own): is_bouncy, dont_slide_downhill,
 # gravity_enabled, set on each fired shot through the game's template setters (runtime codes 5 / 6 / 7, §49).
 SHOT_PHYSICS = {"bouncy":"pb","no_slide":"pn","falls":"pg"}
+# Live projectiles a titan has of each kind, at least (the game's number for its ranged titans) and at most.
+POOL = 5
+MAX_POOL = 100
+# How far / wide (degrees) an auto-aimed shot looks for an enemy (Uka Uka's heavy: AcquireTarget(35,75)).
+AUTO_AIM = (35,75)
+# Units / second a shot moves to and fro while it waits for its delay.
+HOLD_SPEED = .5
+PHYSICS_FIELDS = {"bouncy":"is_bouncy_state","no_slide":"dont_slide_downhill_state","falls":"gravity_enabled_state"}
 LAUNCHERS = {"Straight":1,"Lob":0}      # EProjectileType values (LOB 0, LINEAR 1, DROP 2)
 # Units / second of the game's own launch when a key leaves Speed at "Game default" after
 # another key changed the launcher's speed (measured in game, RESEARCH §39).
@@ -333,6 +343,13 @@ def ammo_settings(record):
     return out
 
 
+def own_physics(gd,name,record=None):
+    """A projectile's own values of the settings a key can override (record: its project record, if it is custom)."""
+    base = ((gd.species((record or {}).get("source") or name) or {}).get("behaviours") or {}).get("m_PhysicsBehaviour") or {}
+    stats = (record or {}).get("stats") or {}
+    return {k:bool(stats.get("m_PhysicsBehaviour."+field,base.get(field))) for k,field in PHYSICS_FIELDS.items()}
+
+
 def shot_direction(e):
     """The arrow: the key's Rotation turns the titan's forward (-Z)."""
     m = titanparts.matrix(dict(center=[0.,0.,0.],rotation=shot_settings(e)["rotation"]))
@@ -356,21 +373,44 @@ def shot_events(cfg):
             if e["mode"]=="Projectile" and e.get("projectile")]
 
 
+def live_shots(cfg,name):
+    """How many of this projectile the titan needs at once. The game takes the oldest one back for a shot that finds none
+    left, even while it waits for its Shot delay or flies: so room for two rounds of the attack (the whole combo, or
+    one other attack) that fires the most of them."""
+    most = 0
+    if "attack_events" in cfg:
+        rounds = {}
+        for action in actiontracks.actions(cfg):
+            attack = "combo" if action.startswith("Swipe ") else action
+            for e in actiontracks.attacks(cfg,action):
+                if e["mode"]=="Projectile" and e.get("projectile")==name:
+                    rounds[attack] = rounds.get(attack,0)+(lock_units(e) if e.get("lock_on") else 1)
+        most = max(rounds.values(),default=0)
+    else:
+        most = sum(s.get("projectile")==name for s in cfg["combo"])
+    return min(MAX_POOL,max(POOL,2*most))
+
+
 def aimed_shot(cfg,e):
     """A Projectile key on the Guard timeline of a titan with Guard aim: it flies at the aiming reticle."""
     return guard_aim(cfg) and any(x is e for x in actiontracks.attacks(cfg,actiontracks.GUARD))
 
 
-def _lua_shot(cfg,e,ammo=None):
-    """One Fire entry: a = projectile, lt / tg / st / lf = launcher type, follow ground, stop on damage,
+def _lua_shot(cfg,e,ammo=None,own=None):
+    """One Fire entry: a = projectile, n = how many of it may be live, lt / tg / st / lf = launcher type, follow ground, stop on damage,
     lifetime (tenths) set before the shot, la = lob arc, sp = speed; dir / lp / aim / dl steer it (Straight);
-    lob = the game's arc with only a launch point; ga = guard aimed (the game's aimed shot, moved to lp)."""
+    aim = at the enemy (never with the guard's reticle);
+    lob = the game's arc with only a launch point; ga = guard aimed (the game's aimed shot, moved to lp).
+    own: the projectile's own physics, for settings the key leaves alone (shot_script)."""
     c = shot_settings(e)
+    c.update({k:v for k,v in (own or {}).items() if c[k] is None})
     a = ammo_settings((ammo or {}).get(e["projectile"]))
-    fields = [f"a={shots(cfg).index(e['projectile'])+1}",f"lt={LAUNCHERS[c['launcher']]}",
+    fields = [f"a={shots(cfg).index(e['projectile'])+1}",f"n={live_shots(cfg,e['projectile'])}",f"lt={LAUNCHERS[c['launcher']]}",
               f"tg={int(bool(c['follow_ground']))}",f"st={int(bool(a['stop_on_damage']))}",
               f"lf={max(1,min(999,round((a['lifetime']+c['delay'])*10)))}"]
     lob = c["launcher"]=="Lob"
+    if (c["auto_aim"] or lob) and not aimed_shot(cfg,e):
+        fields.append("aim=true")
     fields += [f"{code}={int(bool(c[k]))}" for k,code in SHOT_PHYSICS.items() if c[k] is not None]
     if lob and c["lob_arc"]>0:
         fields.append(f"la={c['lob_arc']:.4g}")
@@ -389,19 +429,23 @@ def _lua_shot(cfg,e,ammo=None):
         fields.append("dir={%s}" % ",".join(f"{v:.5g}" for v in d))
         if c["launch_custom"]:
             fields.append(lp)
-        if c["auto_aim"]:
-            fields.append("aim=true")
         if c["delay"]>0:
             fields.append(f"dl={c['delay']:.4g}")
     return "{"+",".join(fields)+"}"
 
 
-# Shared by every custom titan that shoots. CottShoot fires; the projectile's template function
-# (shot_script's wrapper) hands the new projectile to CottShotStart, which steers it every script
+# Shared by every custom titan that shoots. CottShoot fires; CottShotStart steers the shot every script
 # tick through the runtime's velocity command (cott/projectiles.cpp: Teleport(tovector(1e30,code,v))).
+# The projectile's template function (shot_script's wrapper) hands over each NEW projectile, but the launcher
+# only makes num_projectiles (5) of them per titan and then fires the oldest again without calling it: so the
+# titan's projectiles are remembered (CottShotPools), and a shot that made none is the one that jumped back to
+# the titan during the fire call (CottShotReused, docs/RESEARCH.md §39).
 # Everything after the native fire call runs inside pcall: a Lua error there crashes the game.
-SHOT_HELPERS = r"""
+SHOT_HELPERS = titans.NOTES+r"""
 CottShotNext = nil
+CottShotPool = nil
+CottShotMade = false
+CottShotPools = CottNotes()
 CottShotSpeedSet = false
 CottShotArcSet = false
 COTT_SHOT_DT = 1 / 30
@@ -415,32 +459,81 @@ end
 function CottValid(t)
   return t ~= nil and not string.find(tostring(t), "NULL")
 end
--- runtime command (cott/projectiles.cpp): code 1 type, 2 follow ground, 3 stop on damage, 4 lifetime (tenths)
+-- The enemy of an auto-aimed shot. A ridden titan has a target only while the game looks for one, and its melee
+-- attacks look no further than their reach: so look for the shot, and undo it at once (the titan doesn't turn).
+function CottShotTarget(s, c)
+  local T = s.m_TargetingBehaviour
+  local t = T:GetTarget()
+  if not c.aim or CottValid(t) then return t end
+  T:AcquireTarget(COTT_AUTO_AIM)
+  local found = T:GetTarget()
+  T:UnAcquireTarget()
+  if CottValid(found) then return found, true end
+  return t
+end
+-- runtime command (cott/projectiles.cpp): code 1 type, 2 follow ground, 3 stop on damage, 4 lifetime (tenths),
+-- 5 which of the titan's projectiles, 6 how many of it may be live
 function CottLauncher(L, code, v)
   L:SetProjectileLinearLaunchSpeed(-(1000000 + code * 1000 + v))
 end
 function CottShotAim(c, from, sp)
   local t = c.target
-  if not c.aim or t == nil then return nil end
+  if not c.aim or t == nil or not t:exists() then return nil end
   local r = t:GetTransformRow(3)
   local dx, dy, dz = r.x - from[1], r.y + 1.0 - from[2], r.z - from[3]
   local n = math.sqrt(dx * dx + dy * dy + dz * dz)
   if n < 1e-3 then return nil end
   return { dx / n * sp, dy / n * sp, dz / n * sp }
 end
-function CottShotStart(r1, r2)
+-- a projectile the game just made (inside the fire call)
+function CottShotNew(r1, r2)
+  CottShotMade = true
+  if r1 == nil or r2 == nil then return end
+  local e = { a = r1, ph = r2:GetBehaviourByName("m_PhysicsBehaviour") }
+  if CottShotPool ~= nil then table.insert(CottShotPool, e) end
+  CottShotStart(e)
+end
+-- where the titan's projectiles are before a shot (those the game dropped are forgotten)
+function CottShotsBefore(s)
+  local pool = {}
+  for _, e in ipairs(CottShotPools[s] or {}) do
+    if e.a:exists() then
+      local p = e.a:GetTransformRow(3)
+      e.x, e.y, e.z = p.x, p.y, p.z
+      table.insert(pool, e)
+    end
+  end
+  CottShotPools[s] = pool
+  CottShotPool = pool
+end
+-- no new projectile: the game fired one of these again, the one that moved
+function CottShotReused(pool)
+  local best, far = nil, 1e-6
+  for _, e in ipairs(pool) do
+    if e.a:exists() then
+      local p = e.a:GetTransformRow(3)
+      local x, y, z = p.x - e.x, p.y - e.y, p.z - e.z
+      local d = x * x + y * y + z * z
+      if d > far then best, far = e, d end
+    end
+  end
+  if best == nil then return end
+  CottShotStart(best)
+end
+function CottShotStart(e)
   local n = CottShotNext
   CottShotNext = nil
-  if n == nil or r1 == nil or r2 == nil then return end
-  local c = n.c
-  local ph = r2:GetBehaviourByName("m_PhysicsBehaviour")
+  -- whatever still steers this projectile from its last shot stops
+  local st = { t = 0, tries = 0 }
+  e.run = st
+  if n == nil then return end
+  local c, r1, ph = n.c, e.a, e.ph
   local p, a, b, f = n.p, n.r0, n.r1, n.r2
   local function W(v) return { v[1] * a.x + v[2] * b.x + v[3] * f.x, v[1] * a.y + v[2] * b.y + v[3] * f.y,
                                v[1] * a.z + v[2] * b.z + v[3] * f.z } end
   local D = c.dir and W(c.dir) or { f.x, f.y, f.z }
   local P = nil
   if c.lp ~= nil then local o = W(c.lp) P = { p.x + o[1], p.y + o[2], p.z + o[3] } end
-  local st = { t = 0, tries = 0 }
   -- where the game launched the shot from (its spawn joint)
   local o = r1:GetTransformRow(3)
   local P0 = { o.x, o.y, o.z }
@@ -452,7 +545,7 @@ function CottShotStart(r1, r2)
   end
   physics()
   local function step()
-    if not r1:exists() then return end
+    if e.run ~= st or not r1:exists() then return end
     if st.t == 0 then physics() end
     if c.dir == nil and not c.ga and not c.lob then return end
     if c.lob then
@@ -480,7 +573,9 @@ function CottShotStart(r1, r2)
     local hold = c.dl ~= nil and st.t < c.dl
     st.t = st.t + COTT_SHOT_DT
     if hold then
-      CottShotVel(ph, { D[1] * 1e-4, D[2] * 1e-4, D[3] * 1e-4 })
+      -- to and fro, not still: the game puts a projectile that rests for about a second to sleep for good
+      st.hold = -(st.hold or COTT_HOLD)
+      CottShotVel(ph, { D[1] * st.hold, D[2] * st.hold, D[3] * st.hold })
       schedule(0, step)
       return
     end
@@ -498,6 +593,8 @@ function CottShoot(s, c)
     CottLauncher(L, 2, c.tg)
     CottLauncher(L, 3, c.st)
     CottLauncher(L, 4, c.lf)
+    CottLauncher(L, 5, c.a)
+    CottLauncher(L, 6, c.n)
   end
   if c.la ~= nil then
     CottShotArcSet = true
@@ -512,30 +609,36 @@ function CottShoot(s, c)
     sp = COTT_GAME_SPEED
   end
   if sp ~= nil then L:SetProjectileLinearLaunchSpeed(sp) end
-  local target = s.m_TargetingBehaviour:GetTarget()
-  if c.dir == nil and not c.ga and not c.lob and c.pb == nil and c.pn == nil and c.pg == nil then
-    s:FireProjectile(target, s.m_Actor, 0, 20, 6, 8)
-    return
-  end
+  local target, found = CottShotTarget(s, c)
   local a = s.m_Actor
-  CottShotNext = { c = c, target = CottValid(target) and target or nil, sp = sp or COTT_GAME_SPEED,
-                   p = a:GetTransformRow(3), r0 = a:GetTransformRow(0), r1 = a:GetTransformRow(1),
-                   r2 = a:GetTransformRow(2) }
+  CottShotMade = false
+  CottShotPool = nil
+  CottShotNext = nil
+  pcall(CottShotsBefore, s)
+  if c.dir ~= nil or c.ga or c.lob or c.pb ~= nil or c.pn ~= nil or c.pg ~= nil then
+    CottShotNext = { c = c, target = CottValid(target) and target or nil, sp = sp or COTT_GAME_SPEED,
+                     p = a:GetTransformRow(3), r0 = a:GetTransformRow(0), r1 = a:GetTransformRow(1),
+                     r2 = a:GetTransformRow(2) }
+  end
   if c.dir == nil then
-    s:FireProjectile(target, a, 0, 20, 6, 8)
+    -- the last one: don't turn to face the shot (a titan that has a target of its own does, as in the game)
+    s:FireProjectile(target, a, 0, 20, 6, 8, nil, nil, nil, found)
   else
     s:FireInDirection(c.dir, a, 0, 20, 6, 8, nil, 20)
   end
+  if not CottShotMade and CottShotPool ~= nil then pcall(CottShotReused, CottShotPool) end
   CottShotNext = nil
+  CottShotPool = nil
 end
 """
 
 
 def shot_helpers():
-    return SHOT_HELPERS.replace("COTT_GAME_SPEED",f"{GAME_SPEED:g}").replace("COTT_GAME_ARC",f"{GAME_ARC:g}")
+    return SHOT_HELPERS.replace("COTT_GAME_SPEED",f"{GAME_SPEED:g}").replace("COTT_GAME_ARC",f"{GAME_ARC:g}")\
+        .replace("COTT_HOLD",f"{HOLD_SPEED:g}").replace("COTT_AUTO_AIM","{:g}, {:g}".format(*AUTO_AIM))
 
 
-def shot_script(t,projectiles=None):
+def shot_script(t,projectiles=None,gd=None):
     """projectiles: the project's projectile records by name (their stop on damage / lifetime)."""
     import json
     key = identifier(t)
@@ -544,8 +647,13 @@ def shot_script(t,projectiles=None):
     names = ",".join(json.dumps(n) for n in ammo)
     # Fire numbers: 1..len(ammo) = the plain shot of that projectile (older combo steps),
     # then one per Projectile key (shot_events), with the key's own settings.
-    plain = [_lua_shot(cfg,dict(mode="Projectile",projectile=n),projectiles) for n in ammo]
-    table = ",".join(plain+[_lua_shot(cfg,e,projectiles) for e in shot_events(cfg)])
+    events = [dict(mode="Projectile",projectile=n) for n in ammo]+shot_events(cfg)
+    # The game fires the same few projectiles again and again (SHOT_HELPERS), and what a key changed stays on them:
+    # a setting that one key overrides is spelled out for all the others too.
+    changed = [k for k in SHOT_PHYSICS if any(shot_settings(e)[k] is not None for e in events)] if gd else []
+    own = {n:{k:v for k,v in own_physics(gd,n,(projectiles or {}).get(n)).items() if k in changed}
+           for n in ammo} if changed else {}
+    table = ",".join(_lua_shot(cfg,e,projectiles,own.get(e["projectile"])) for e in events)
     return f"""
 do
   local ammo = {{{names}}}
@@ -553,7 +661,7 @@ do
   local selected = 1
   TemplateActorFunctions["Weapons:Projectile:{key}"] = function(a,b,c,d,e)
     local r = {{TemplateActorFunctions[ammo[selected]](a,b,c,d,e)}}
-    if CottShotNext ~= nil then pcall(CottShotStart, r[1], r[2]) end
+    pcall(CottShotNew, r[1], r[2])
     return unpack(r)
   end
   function Fire{key}(s,index)
