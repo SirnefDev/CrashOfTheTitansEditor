@@ -1226,8 +1226,11 @@ def special_plan(cfg,export=False):
             # The game's growing explosion (a Lua call, _special_events); its effect is an ordinary effect event.
             if e.get("effect"):
                 # Plays its own length, like the stock event (end -1): Yuktopus's blast is an 80-frame ring.
-                effects.append(dict(name=e["effect"],joint=box["joint"],center=list(box["center"]),
-                                    rotation=[0.,0.,0.],frame=start,scale=float(e["effect_scale"]),_vfx=True))
+                blast = dict(name=e["effect"],joint=box["joint"],center=list(box["center"]),
+                             rotation=[0.,0.,0.],frame=start,scale=float(e["effect_scale"]),_vfx=True)
+                # A colour of its own takes two copies that play together (passive.painted).
+                effects.extend([dict(blast,color=e["color"],painted=way) for way in ("filters","adds")]
+                               if e.get("color") else [blast])
             if export:
                 continue
             # Preview: the damage sphere growing, then holding.
@@ -1244,7 +1247,7 @@ def special_plan(cfg,export=False):
                 effects.append(dict(name=e["effect"],joint=box["joint"],center=list(box["center"]),
                                     rotation=aoe.flame_rotation(e,preview=not export),
                                     frame=start,end=end,active=end-start,scale=float(e["effect_scale"]),
-                                    attached=True,_vfx=True))
+                                    attached=True,_vfx=True,**(dict(color=e["color"]) if e.get("color") else {})))
             add(start,e["active"],[dict(shape(d),radius=r) for d,r in aoe.cone(e)])
         elif mode=="Beam":
             length = e["length"]
@@ -1286,12 +1289,9 @@ def _align_emitters(chunks):
 
 
 def effect_rotation(item):
-    if "rotation" not in item:
-        return (0,0,0,-1)
-    # The game turns an event's effect the other way round than its bones: a beam turned 60 degrees
-    # was drawn mirrored to its damage (in game 2026-12-22).
-    x,y,z,w = rig.quaternion(titanparts.matrix(dict(item,scale=1)))
-    return (x,y,z,-w)
+    """The event's orientation and playEffectTime: angles in radians, turned in titanparts.matrix's order
+    (seen in game, RESEARCH 71), then -1 = the effect plays its own length."""
+    return (*np.radians(item.get("rotation",(0.,0.,0.))),-1.)
 
 
 def _events(section,replace,items,sounds=None):
@@ -2754,6 +2754,16 @@ def compile_species(gd, project, repl):
                 item["name"] = name
                 (root.children if local else foreign).extend(front+back)
                 continue
+            if item.get("painted"):
+                name = item["name"]+f"_{key[5:]}_{i}"
+                parts = passive.painted(idx,item["name"],name[len(item["name"]):],item["color"],item["painted"]=="filters")
+                if not parts:
+                    item["_empty"] = True
+                    continue
+                _align_emitters(parts)
+                (root.children if local else foreign).extend(parts)
+                item["name"] = name
+                continue
             particles = item.get("_vfx") and any(idx[k][1].find_all(0x15900)
                                        for k in fx.effect_closure(idx,item["name"]))
             if item.get("color") or particles:
@@ -2783,6 +2793,8 @@ def compile_species(gd, project, repl):
             cfg["_stars"] = STAR_EFFECT+"_"+key[5:],height
             foreign.extend(c for _,c in effect_index(gd,STAR_EFFECT).values())
             foreign.extend(star_effect(gd,cfg["_stars"][0],size))
+        for items in cfg["effects"].values():
+            items[:] = [item for item in items if not item.get("_empty")]
         bank, animations = _bind(bank,mapping[key],cfg,key,model,gd.read("fighttrees/bear.bfig"),crash,mapping[None],turns)
         chunks = model_chunks(gd,model,key,cfg["boxes"],anchors.values(),cfg)
         if tattoo.active(cfg):

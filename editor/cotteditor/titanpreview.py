@@ -14,12 +14,13 @@ LAYER_FS = FS.replace("vec3 v_col","vec4 v_col").replace("vec4(v_col, 1.0)","v_c
 
 
 def blending(shader,default=True):
-    """How a decoded game shader blends: "alpha" (smoke, cracks), True (additive glow) or False (opaque)."""
+    """How a decoded game shader blends: "alpha" (smoke, cracks), "filter" (coloured glass, passive.painted), True
+    (additive glow) or False (opaque)."""
     if not shader:
         return default
     if not shader.get("translucent"):
         return False
-    return "alpha" if shader["params"].get("BLMD")==1 else True
+    return {1:"alpha",passive.FILTERS:"filter"}.get(shader["params"].get("BLMD"),True)
 
 
 class Track:
@@ -362,11 +363,11 @@ class Layers:
         p["u_hasTex"].value = image is not None
         p["u_mvp"].write(uniform(mvp))
         # The game's glow adds the colour as it is: some slashes have alpha 0 throughout.
-        glow = blend not in (False,"alpha")
+        glow = blend not in (False,"alpha","filter")
         p["u_color"].value = (opacity,opacity,opacity,1) if glow else (1,1,1,opacity)
         if blend or opacity<1:
             ctx.enable(gl.BLEND)
-            ctx.blend_func = (gl.ONE,gl.ONE) if glow else (
+            ctx.blend_func = (gl.ONE,gl.ONE) if glow else (gl.DST_COLOR,gl.ZERO) if blend=="filter" else (
                 gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA)      # the window stays opaque
             ctx.fbo.depth_mask = False
         if vertices.shape[1]==8:
@@ -513,6 +514,15 @@ class Layers:
                     chunks = front+back
                 self.assets[name] = Asset(p3d.Chunk(p3d.ROOT_ID,b"",chunks))
             item = {k:v for k,v in item.items() if k!="color"}
+        elif item.get("painted"):
+            # A coloured blast: the copy the export makes.
+            name = name,item["painted"],tuple(item["color"])
+            if name not in self.assets:
+                idx = customtitan.effect_index(self.gd,item["name"])
+                chunks = [c for (kind,_),(_,c) in idx.items() if kind in (fx.TEXTURE,fx.SHADER)]
+                self.assets[name] = Asset(p3d.Chunk(p3d.ROOT_ID,b"",chunks+passive.painted(
+                    idx,item["name"],"_preview",item["color"],item["painted"]=="filters")))
+            item = {k:v for k,v in item.items() if k!="color"}
         elif name not in self.assets:
             idx = customtitan.effect_index(self.gd,name)
             # Everything the export takes along: the parts and the animations bound to them by name.
@@ -553,7 +563,7 @@ class Layers:
                 continue
             v = mesh.vertices(age)
             blend = blending(asset.package["shaders"].get(mesh.shader),False)
-            if blend and not asset.clip and not length and not mesh.track and not beam:
+            if blend and blend!="filter" and not asset.clip and not length and not mesh.track and not beam:
                 v[:,5:8] *= max(0,1-age/16)
             self.render(pv@joints[mesh.joint],v,image(mesh.shader),blend,alpha)
         for n,(i,em) in enumerate(asset.emitters):

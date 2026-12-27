@@ -88,9 +88,9 @@ def effect_picker(gd,name,change):
                              lambda i:change(names[i]) if i>=0 else None))
 
 
-def tint_buttons(parent,k,changed):
+def tint_buttons(parent,k,changed,label="Particle tint"):
     """The buttons that set and clear k["color"]."""
-    tint = QPushButton("Particle tint")
+    tint = QPushButton(label)
     reset = QPushButton("Reset tint")
     def update_color(value):
         if value:
@@ -98,7 +98,7 @@ def tint_buttons(parent,k,changed):
             tint.setText("Tint "+QColor(*value).name())
         else:
             k.pop("color",None)
-            tint.setText("Particle tint")
+            tint.setText(label)
         changed()
     def choose():
         color = QColorDialog.getColor(QColor(*k.get("color",[255]*3)),parent)
@@ -834,6 +834,8 @@ class Timeline(QWidget):
             self.radius_controls(f,k)
             self.volume_controls(f,k,kind)
             return
+        if kind in ("Growing AoE","Flamethrower") and k.get("effect"):
+            f.addRow(tint_buttons(self,k,self.studio.preview.update,"Effect colour…"))
         if kind=="Growing AoE":
             self.aoe_controls(f,k)
             self.volume_controls(f,k,kind)
