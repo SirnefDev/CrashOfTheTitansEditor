@@ -33,6 +33,7 @@
 #include "behavior_graph.h"
 #include "cutscenes.h"
 #include "species.h"
+#include "projectiles.h"
 #include "../fs/vfs.h"
 #include "../kernel/kernel.h"
 #include "../kernel/memory.h"
@@ -53,6 +54,7 @@ extern "C" PPC_FUNC(__imp__sub_820A0160);   // tree player: look for a way out o
 extern "C" PPC_FUNC(__imp__sub_82210F80);   // DO_SpawnEnemy: run (this, ...)
 extern "C" PPC_FUNC(__imp__sub_82119D28);   // fight tree: set its subtype name (this, text)
 extern "C" PPC_FUNC(__imp__sub_8213D3C0);   // approach behaviour: update (this, f1 = step)
+PPC_EXTERN_FUNC(sub_8210FC38);              // damageable behaviour: how hard a hit of a strength is (this, f1)
 PPC_EXTERN_FUNC(sub_8213D590);              // approach behaviour: target actor
 PPC_EXTERN_FUNC(sub_82115B58);              // combat behaviour: target actor (0 = none)
 PPC_EXTERN_FUNC(sub_82097180);              // message 39 (facing): constructor
@@ -782,7 +784,20 @@ PPC_FUNC(sub_82113470)
     const uint32_t self = ctx.r3.u32, actor = ctx.r4.u32, message = ctx.r5.u32;
     const bool hit = !Graphs().empty() && LoadBE32(message + 4) == 12 && LoadBE32(message + 16) == 0 &&
                      (*g_memory.Translate(self + 24) & 0x40);
+    const float reacts = LoadBE32(message + 4) == 12 && LoadBE32(message + 16) == 0 ? cott::projectiles::Hit(message) : 0;
+    PPCContext after = ctx;
     __imp__sub_82113470(ctx, base);
+    if (const uint32_t got = reacts > 0 ? LoadBE32(self + 244) : 0; got && LoadBE32(got + 20) == 0)
+    {
+        // The shot's Strength got it through; the reaction goes by its Knockback: +32 the strength, +24 how hard a hit that is.
+        uint32_t bits;
+        std::memcpy(&bits, &reacts, 4);
+        StoreBE32(got + 32, bits);
+        after.r3.u64 = self;
+        after.f1.f64 = reacts;
+        sub_8210FC38(after, base);
+        StoreBE32(got + 24, after.r3.u32);
+    }
     const uint32_t info = hit ? LoadBE32(self + 244) : 0;
     if (!info)
         return;

@@ -30,6 +30,7 @@ extern "C" PPC_FUNC(__imp__sub_820BEED8);
 extern "C" PPC_FUNC(__imp__sub_821A96C8);   // CheckInputEvent(part, input map type, event)
 extern "C" PPC_FUNC(__imp__sub_82120EF8);   // draws the stamina rows (stars) over the titans
 extern "C" PPC_FUNC(__imp__sub_820A71C8);   // one vertex into a stream (stream, position, colour, texture place)
+extern "C" PPC_FUNC(__imp__sub_8210FA18);   // CDamageableBehaviour:SetBlockThreshold(this, f1)
 extern "C" PPC_FUNC(__imp__sub_82141E58);   // CPhysicsBehaviour:CollidedWithSlideyFloor
 extern "C" PPC_FUNC(__imp__sub_82141F08);   // CPhysicsBehaviour:CollidedWithAnySurface
 
@@ -548,6 +549,10 @@ void cott::species::Spawned(uint32_t tree)
         newTrees.insert(tree);
 }
 
+struct Armor { bool on = false, stun = false; };
+static std::mutex armorLock;
+static std::map<uint32_t, Armor> armors;        // by the titan's CDamageableBehaviour
+
 // The game uses the memory of dead titans (and of the last level's) again: a new one starts without their combo,
 // guard, roll and lock-on.
 static void Renew(uint32_t npc)
@@ -563,6 +568,8 @@ static void Renew(uint32_t npc)
     rolling.erase(npc);
     lockPhases.erase(npc);
     lockRefused.erase(npc);
+    std::lock_guard<std::mutex> lock(armorLock);
+    armors.erase(LoadBE32(npc + 220));
 }
 
 static void Remember(uint32_t npc)
@@ -582,6 +589,83 @@ static const Species* TypeOf(uint32_t actor)
             return type;
     titans.erase(it);        // that titan is gone, its memory is used again
     return nullptr;
+}
+
+// Anti-Interrupt keys (fighttree.py CottArmor): while one is on, a hit still takes health but the titan's fight tree doesn't
+// see it, so nothing answers it. Lua: SetBlockThreshold(-1000001) begins, (-1000002) ends. RESEARCH section 70.
+PPC_FUNC(sub_8210FA18)
+{
+    const double value = ctx.f1.f64;
+    if (value > -999999.0)
+    {
+        __imp__sub_8210FA18(ctx, base);
+        return;
+    }
+    const bool on = value > -1000001.5;
+    std::lock_guard<std::mutex> lock(armorLock);
+    armors[ctx.r3.u32].on = on;
+    if (std::getenv("COTT_SPECIES_PROBE"))
+        Log("[species] anti-interrupt %08X %s", ctx.r3.u32, on ? "on" : "off");
+}
+
+// The exits that answer a hit: 725 on its own (stun by a titan's skin, freeze, thrown, stunned, scared, goo, bounce, heavy to
+// light), 956 with Crash riding. The game's instant deaths (732, 733, 968) and dying (1029) are not among them.
+static bool AnswersHit(uint32_t exit)
+{
+    static const std::set<uint32_t> all{727, 728, 729, 730, 731, 742, 756, 769, 790, 797, 798, 804, 820, 830, 855,
+                                        957, 966, 969, 970, 981, 982, 1005};
+    return all.count(exit) != 0;
+}
+
+static void SelectArmored(PPCContext& ctx, uint8_t* base, bool exit)
+{
+    constexpr uint32_t DAMAGEABLE = 220, JACKING = 328, LAST_HIT = 244, STUN_STATE = 0x45C, STUNNED = 2, EXIT_STUN = 769;
+    auto select = exit ? __imp__sub_82191590 : __imp__sub_82199E50;
+    const uint32_t npc = ctx.r3.u32, damageable = LoadBE32(npc + DAMAGEABLE);
+    Armor armor;
+    {
+        std::lock_guard<std::mutex> lock(armorLock);
+        if (auto it = armors.find(damageable); it != armors.end())
+            armor = it->second;
+    }
+    PPCContext again = ctx;
+    select(ctx, base);
+    const uint32_t n = ctx.r3.u32;
+    if (!exit)
+    {
+        // Back to standing, or reacting after all: whatever its attack left on is over.
+        if ((armor.on || armor.stun) && ((n >= 12 && n <= 17) || (n >= 301 && n <= 311) || (n >= 734 && n <= 1048)))
+        {
+            std::lock_guard<std::mutex> lock(armorLock);
+            armors.erase(damageable);
+        }
+        return;
+    }
+    if (armor.on && ctx.r3.s32 > 0 && AnswersHit(n))
+    {
+        // As in a frame without a hit: the attack's own ways out (next combo step, done) still count.
+        const uint32_t hit = LoadBE32(damageable + LAST_HIT);
+        StoreBE32(damageable + LAST_HIT, 0);
+        ctx = again;
+        select(ctx, base);
+        StoreBE32(damageable + LAST_HIT, hit);
+        if (n == EXIT_STUN)
+        {
+            std::lock_guard<std::mutex> lock(armorLock);
+            armors[damageable].stun = true;
+        }
+        if (std::getenv("COTT_SPECIES_PROBE"))
+            Log("[species] anti-interrupt %08X held back %u", damageable, n);
+    }
+    else if (armor.stun && !armor.on)
+    {
+        // Its last star went while nothing could stop it: stunned now.
+        const uint32_t jacking = LoadBE32(npc + JACKING);
+        if (ctx.r3.s32 <= 0 && jacking && LoadBE32(jacking + STUN_STATE) == STUNNED)
+            ctx.r3.u64 = EXIT_STUN;
+        std::lock_guard<std::mutex> lock(armorLock);
+        armors[damageable].stun = false;
+    }
 }
 
 // The native selectors call themselves recursively in original index space.
@@ -640,7 +724,10 @@ static void SelectStrong(PPCContext& ctx, uint8_t* base, bool exit)
         ctx.f1.f64 = ctx.f1.f64 > light[probePrev == 76 ? 0 : 1] ? 1e6 : 0;
     }
     inside = true;
-    select(ctx, base);
+    if (type)
+        SelectArmored(ctx, base, exit);
+    else
+        select(ctx, base);
     if (type)       // a behavior graph's attacks (behavior.cpp)
         ctx.r3.u64 = exit ? uint64_t(int64_t(cott::behavior::Exit(actor, probeNode, probePrev, ctx.r3.s32, goOn)))
                           : cott::behavior::Enter(actor, ctx.r3.u32);
@@ -1010,6 +1097,7 @@ PPC_FUNC(sub_820A71C8)
 
 PPC_FUNC(sub_82199E50) { SelectStrong(ctx, base, false); }
 PPC_FUNC(sub_82191590) { SelectStrong(ctx, base, true); }
+
 
 bool cott::species::RollGoesOn() { return rollGoesOn.load(); }
 

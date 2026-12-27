@@ -541,8 +541,7 @@ class Studio(QDialog):
         cfg = self.cfg
         combo = cfg["combo"]
         def resize(add):
-            banks = ("effects","timeline_frames","animation_keys","attack_events","timeline_rows","move_keys",
-                     "sound_keys")
+            banks = actiontracks.BANKS
             if add:
                 source = f"Swipe {self.step_index+1}"
                 combo.append(copy.deepcopy(combo[self.step_index]))

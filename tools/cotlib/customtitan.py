@@ -296,7 +296,8 @@ def launcher(t,gd,fields):
 # launcher always had it off, measured in game). lob_arc 0 = the game's own arc (0.5).
 SHOT_DEFAULTS = dict(launch_custom=False,center=[0.,1.6,-1.2],rotation=[0.,0.,0.],auto_aim=True,
                      launcher="Straight",lob_arc=0.,follow_ground=False,speed=0.,delay=0.,
-                     bouncy=None,no_slide=None,falls=None)
+                     bouncy=None,no_slide=None,falls=None,statuses=[],
+                     strength=0)
 # The shot's own physics, overriding its projectile's (None = the projectile's own): is_bouncy, dont_slide_downhill,
 # gravity_enabled, set on each fired shot through the game's template setters (runtime codes 5 / 6 / 7, §49).
 SHOT_PHYSICS = {"bouncy":"pb","no_slide":"pn","falls":"pg"}
@@ -396,6 +397,48 @@ def aimed_shot(cfg,e):
     return guard_aim(cfg) and any(x is e for x in actiontracks.attacks(cfg,actiontracks.GUARD))
 
 
+# What a shot hits with when nothing is chosen (Battler's special). A key's own strength (0 = automatic) decides what
+# blocks the shot (blocking.py); how its victim reacts stays with the Knockback.
+SHOT_STRENGTH = 20
+MAX_SHOT_STRENGTH = 999
+
+
+def shot_strength(e):
+    """What blocks a Projectile key's shot: a block of this strength or more."""
+    if e.get("strength"):
+        return int(e["strength"])
+    reaction = next((s for s in REACTIONS if s in e.get("statuses",())),None)
+    return {"Launch":KNOCKOVER,"Knockover":KNOCKOVER,"Stumble":STUMBLE}.get(reaction,SHOT_STRENGTH)
+
+
+def shot_hit(e):
+    """What a Projectile key's On hit and Knockback add to its Fire entry, the same as a hitbox's (_volume_attack):
+    hs = strength, hb = block breaker, hr = the reaction's strength if hs isn't it (1 to 3: SHOT_STRENGTH, STUMBLE,
+    KNOCKOVER), hn = attack name (1 freeze, 2 stun, 3 launch), hp = poison, hl = the launch's
+    power / direction / up angle."""
+    statuses = set(e.get("statuses",()))
+    if statuses.difference(STATUSES):
+        raise ValueError("Unknown On hit or Knockback setting on a Projectile key")
+    reaction = next((s for s in REACTIONS if s in statuses),None)
+    out = []
+    strength = {"Launch":KNOCKOVER,"Knockover":KNOCKOVER,"Stumble":STUMBLE}.get(reaction)
+    own = int(e.get("strength") or 0)
+    if not 0<=own<=MAX_SHOT_STRENGTH:
+        raise ValueError(f"A Projectile key's Strength goes from 1 to {MAX_SHOT_STRENGTH}")
+    if own and own!=(strength or SHOT_STRENGTH):
+        out += [f"hs={own}",f"hb={own}",f"hr={(SHOT_STRENGTH,STUMBLE,KNOCKOVER).index(strength or SHOT_STRENGTH)+1}"]
+    elif strength:
+        out += [f"hs={strength}",f"hb={strength}"]
+    if reaction in ("Freeze","Stun","Launch"):
+        out.append(f"hn={('Freeze','Stun','Launch').index(reaction)+1}")
+    if reaction=="Launch":
+        launch = {**LAUNCH,**e.get("launch",{})}
+        out.append(f"hl={{{launch['power']:g},{launch['angle']:g},{launch['up']:g}}}")
+    if "Poison" in statuses:
+        out.append("hp=1")
+    return out
+
+
 def _lua_shot(cfg,e,ammo=None,own=None):
     """One Fire entry: a = projectile, n = how many of it may be live, lt / tg / st / lf = launcher type, follow ground, stop on damage,
     lifetime (tenths) set before the shot, la = lob arc, sp = speed; dir / lp / aim / dl steer it (Straight);
@@ -408,6 +451,7 @@ def _lua_shot(cfg,e,ammo=None,own=None):
     fields = [f"a={shots(cfg).index(e['projectile'])+1}",f"n={live_shots(cfg,e['projectile'])}",f"lt={LAUNCHERS[c['launcher']]}",
               f"tg={int(bool(c['follow_ground']))}",f"st={int(bool(a['stop_on_damage']))}",
               f"lf={max(1,min(999,round((a['lifetime']+c['delay'])*10)))}"]
+    fields += shot_hit(e)
     lob = c["launcher"]=="Lob"
     if (c["auto_aim"] or lob) and not aimed_shot(cfg,e):
         fields.append("aim=true")
@@ -586,7 +630,33 @@ function CottShotStart(e)
   -- the game sets the launch velocity after this template call: steer from the next tick
   schedule(0, step)
 end
-function CottShoot(s, c)
+-- What a shot does to whoever it hits. The victim is told a strength and an attack name, nothing else of ours: so the
+-- launch settings (a number in CottShotThrows), poison and the reaction of a shot with a Strength of its own travel as
+-- strength less n/8192, n = 8 * number + 2 * reaction + poison. A hit is compared with whole numbers only, so it stays the
+-- same hit. The runtime adds the poison and the reaction (cott/projectiles.cpp).
+CottShotThrows = {}
+function CottShotMark(c)
+  local n = (c.hp or 0) + 2 * (c.hr or 0)
+  if c.hl ~= nil then
+    local at = nil
+    for i, t in ipairs(CottShotThrows) do
+      if t.p == c.hl[1] and t.a == c.hl[2] and t.u == c.hl[3] then at = i end
+    end
+    if at == nil and table.getn(CottShotThrows) < 500 then
+      table.insert(CottShotThrows, { p = c.hl[1], a = c.hl[2], u = c.hl[3] })
+      at = table.getn(CottShotThrows)
+    end
+    n = n + 8 * (at or 0)
+  end
+  c.hs = (c.hs or COTT_SHOT_STRENGTH) - n / 8192
+end
+-- the launch settings of the shot that hit this victim (CottFly), or nil
+function CottShotThrown(s)
+  local v = CDamageableBehaviour.GetDamageStrength(s.m_DamageableBehaviour)
+  local n = math.floor((math.ceil(v) - v) * 8192 + 0.5)
+  return CottShotThrows[math.floor(n / 8)]
+end
+function CottShoot(s, c, jacked)
   local L = s.m_ProjectileLauncherBehaviour
   if c.lt ~= nil then
     CottLauncher(L, 1, c.lt)
@@ -620,11 +690,15 @@ function CottShoot(s, c)
                      p = a:GetTransformRow(3), r0 = a:GetTransformRow(0), r1 = a:GetTransformRow(1),
                      r2 = a:GetTransformRow(2) }
   end
+  local name = nil
+  if c.hn == 1 then name = "RatcicleSpecialAttack"
+  elseif c.hn == 2 then name = jacked == 1 and "JackedBearSpecial" or "GrizzlySpecialAttack"
+  elseif c.hn == 3 then name = "UkaLightAttack" end
   if c.dir == nil then
     -- the last one: don't turn to face the shot (a titan that has a target of its own does, as in the game)
-    s:FireProjectile(target, a, 0, 20, 6, 8, nil, nil, nil, found)
+    s:FireProjectile(target, a, 0, c.hs, 6, 8, nil, name, c.hb, found)
   else
-    s:FireInDirection(c.dir, a, 0, 20, 6, 8, nil, 20)
+    s:FireInDirection(c.dir, a, 0, c.hs, 6, 8, name, c.hb or 20)
   end
   if not CottShotMade and CottShotPool ~= nil then pcall(CottShotReused, CottShotPool) end
   CottShotNext = nil
@@ -635,7 +709,7 @@ end
 
 def shot_helpers():
     return SHOT_HELPERS.replace("COTT_GAME_SPEED",f"{GAME_SPEED:g}").replace("COTT_GAME_ARC",f"{GAME_ARC:g}")\
-        .replace("COTT_HOLD",f"{HOLD_SPEED:g}").replace("COTT_AUTO_AIM","{:g}, {:g}".format(*AUTO_AIM))
+        .replace("COTT_SHOT_STRENGTH",f"{SHOT_STRENGTH:g}").replace("COTT_HOLD",f"{HOLD_SPEED:g}").replace("COTT_AUTO_AIM","{:g}, {:g}".format(*AUTO_AIM))
 
 
 def shot_script(t,projectiles=None,gd=None):
@@ -659,15 +733,16 @@ do
   local ammo = {{{names}}}
   local shots = {{{table}}}
   local selected = 1
+  for _, c in ipairs(shots) do CottShotMark(c) end
   TemplateActorFunctions["Weapons:Projectile:{key}"] = function(a,b,c,d,e)
     local r = {{TemplateActorFunctions[ammo[selected]](a,b,c,d,e)}}
     pcall(CottShotNew, r[1], r[2])
     return unpack(r)
   end
-  function Fire{key}(s,index)
+  function Fire{key}(s,index,jacked)
     local c = shots[index] or shots[1]
     selected = c.a
-    CottShoot(s, c)
+    CottShoot(s, c, jacked)
   end
 end
 """
@@ -1051,6 +1126,7 @@ def _phase(cfg,begin,end):
                                     active=e["active"]-max(0,begin-e["frame"]))
         for e in cfg["special_events"] if e["frame"]<end and
         (e["frame"]>=begin or (e["mode"]=="Beam" and e["frame"]+e["active"]>begin))]
+    phase["_armor"] = [(max(a,begin)-begin,min(b,end)-begin) for a,b in cfg.get("_armor",()) if a<end and b>begin]
     items = []
     for item in cfg["effects"].get("Special",[]):
         if item["frame"]>=end or (item["frame"]<begin and item.get("end",0)<=begin):
@@ -1370,9 +1446,14 @@ def _special_events(section,cfg,jacked,floor,radial=None):
         opening,closing = re.search(guard,on),re.search(guard,off)
         if opening and closing:
             events.append(timed(*struct.unpack_from(">ff",section,a-8),opening[0],closing[0]))
+    for begin,finish in cfg.get("_armor",()):
+        # Anti-Interrupt: up to the end of the timeline = until the titan leaves the attack.
+        events.append(timed(begin,-1 if finish>=limit else finish,b"CottArmor(self,1)",b"CottArmor(self,0)"))
     for e in cfg["special_events"]:
         if e["mode"]=="Projectile":
             call = cfg["_fire"].get(id(e)) or cfg["_fire"][e["projectile"]]
+            if jacked and "Stun" in e.get("statuses",()):
+                call = call[:-1]+b",1)"         # the ridden titan's stun has its own name
             if jacked and e.get("_lock"):
                 # Lock-on: the shot once per unit, each at its lock (spread over the locks in turn).
                 # Not in the special's first ticks: aiming has only just gone off, a shot would still fly to the cursor.
@@ -1851,6 +1932,7 @@ def _bind(bank, mapping, config, key, model, bear, crash,original,turns):
     anims = {}
     seated = {}
     moves = {282:("Fall",41),297:("Fall",41),684:("Land",18),378:("Block",32),385:("Block",32),
+             401:("Block",32),**{i:_action(i-4,"") for i in species.RIDER_HIT},
              614:("Heavy",86),622:("Heavy",86),627:("Heavy",86),671:("Special",duration(config,"Special")),263:("Jack roar",99),269:("Jack",88)}
     whole = config
     cut = beam_start(whole)
@@ -2077,6 +2159,9 @@ def _bind(bank, mapping, config, key, model, bear, crash,original,turns):
                 # Last: a clip's name can end right before its speed, and 8.0 begins with an "A" that the searches
                 # for clip names above would take for one more letter.
                 titansize.movement(section,config)
+            if source==HEAVY_WINDUP[0] and any(a<=0 for a,_ in actiontracks.armored(config,"Heavy")):
+                # Holding the button down: the heavy's first pose, before its timeline begins.
+                section = bytearray(_timed_script(section,"CottArmor(self,1)","CottArmor(self,0)",first=True))
             sounds = config["_sounds"].get(slot,[]) if slot is not None and "_sounds" in config else None
             data[start:end] = _events(section,slot is not None,items,sounds)
     return bytes(data), list(seated.values()) + [_animation(model,c,n,f,d,span) for n,(c,f,d,span) in anims.items()]
@@ -2591,7 +2676,7 @@ def compile_species(gd, project, repl):
                 plan = dict(boxes=cfg["boxes"],_first_special=len(cfg["boxes"]),
                             special_events=actiontracks.attacks(cfg,slot),
                             timeline_frames={"Special":frames},_fire=cfg["_fire"],
-                            _ordinary=native_frames(cfg,slot))
+                            _ordinary=native_frames(cfg,slot),_armor=actiontracks.armored(cfg,slot))
                 added,shapes,plan["_contacts"] = special_plan(plan,export=True)
                 cfg["boxes"].extend(shapes)
                 cfg["effects"][slot].extend(added)
@@ -2599,6 +2684,7 @@ def compile_species(gd, project, repl):
         # Sound keys: their events per action; the rules and lines are titanvoice.build's (core).
         titansfx.migrate(cfg)
         cfg["_sounds"] = titansfx.plan(cfg)[0]
+        cfg["_armor"] = actiontracks.armored(cfg,"Special")
         visuals,volumes,cfg["_contacts"] = special_plan(cfg,export=True)
         if walking_windows(cfg):
             cfg["_walking_blend"] = _walking_blend(gd)

@@ -13,6 +13,7 @@ import re
 from . import titans
 
 PASSIVE, GUARD = 0, 65          # the game's Spike
+TOP_GUARD = 85                  # Nina and Uka Uka, the game's highest
 PUNCH_PROOF = 4                 # Scorporilla, Shellephant and Yuktopus: what the old "basic punches" setting used
 LIMIT = 1000                    # the game's own "blocks everything", while a titan is being jacked
 SHIELD = "m_DamageableBehaviour.current_shieldpoints_max_number"

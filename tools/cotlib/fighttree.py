@@ -57,12 +57,21 @@ function CottRelease(v)
   if CottReleaseFn == nil then CottReleaseFn = tovector().release end
   CottReleaseFn(v)
 end
+-- Anti-Interrupt keys: the runtime (cott/species.cpp) takes these two numbers, the game never sees them.
+function CottArmor(s,on)
+  local v = -1000002
+  if on == 1 then v = -1000001 end
+  s.m_DamageableBehaviour:SetBlockThreshold(v)
+end
 -- Same physics calls as the game's FlyAwayFromAttackingActor (damageable_methods):
 -- flat direction away from the attacker plus y=1 (45 degrees) times the force.
 function CottFly(s,f)
   local d = CDamageableBehaviour.GetDamager(s.m_DamageableBehaviour)
   local l = nil
-  if d ~= nil and ScriptObject.exists(d) then l = CottLauncher(d) end
+  if d ~= nil and ScriptObject.exists(d) then
+    if CottShotThrown ~= nil then l = CottShotThrown(s) end
+    if l == nil then l = CottLauncher(d) end
+  end
   if l == nil then
     s:FlyAwayFromAttackingActor(f)
     return

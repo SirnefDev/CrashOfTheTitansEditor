@@ -9,7 +9,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
-VERSION = "1.0.1"  # Set this to the numeric tag before packaging a release.
+VERSION = "1.0.2"  # Set this to the numeric tag before packaging a release.
 REPO = "CrashleyMODS/CrashOfTheTitansEditor"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 

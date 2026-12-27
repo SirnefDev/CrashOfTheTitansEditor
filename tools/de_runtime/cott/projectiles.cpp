@@ -12,6 +12,7 @@
 #include "species.h"
 #include "../kernel/kernel.h"
 #include "../kernel/memory.h"
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <atomic>
@@ -294,6 +295,41 @@ PPC_FUNC(sub_8212F238)
     if (std::getenv("COTT_PROJ_LOG"))
         Log("[cott] pool %08X kind %d: %s projectile %08X (%u of %u)", pool, kind, reuse < size ? "reused" : "made",
             actor, (LoadBE32(pool + 16) - begin) / 4, (capacity - begin) / 4);
+}
+
+// Lua can give poison to a titan's own attacks only (AttackWithDOT), not to a shot. A shot's strength is a whole number less
+// n/8192 when it has something of its own (customtitan.SHOT_HELPERS, CottShotMark): n = poison + 2 * reaction + 8 * launch.
+// Reaction 1 to 3: the key has a Strength of its own, which decides only what blocks the shot. Poison: the damage
+// message then gets what StartDamageWithDOT puts there: +76 the name's id, +84 damage, +88 power, +92 interval, +96 duration
+// (the numbers of fighttree.py's CottPoison), and flag 0x20 at +108.
+float cott::projectiles::Hit(uint32_t message)
+{
+    const uint32_t body = LoadBE32(message + 20), info = Guest(body) ? LoadBE32(body + 4) : 0;
+    if (!Guest(info))
+        return 0;
+    const float strength = AsFloat(LoadBE32(info + 64));
+    if (!(strength > 0 && strength < 1000))
+        return 0;
+    const float mark = (std::ceil(strength) - strength) * 8192;
+    if (mark < 1 || mark != std::floor(mark))
+        return 0;
+    static const float reactions[4]{0, 20, 40, 76};     // customtitan.SHOT_STRENGTH, STUMBLE, KNOCKOVER
+    const float reaction = reactions[(int(mark) >> 1) & 3];
+    const float reacts = reaction > 0 ? reaction - mark / 8192 : 0;
+    if (std::getenv("COTT_PROJ_LOG"))
+        Log("[cott] shot hits: strength %.4f mark %d by %08X", strength, int(mark), LoadBE32(info + 20));
+    if (!(int(mark) & 1))
+        return reacts;
+    uint64_t name = 0;
+    for (const char* c = "Poison"; *c; c++)
+        name = (name * 65599) ^ uint64_t(*c);
+    StoreBE32(info + 76, uint32_t(name >> 32));
+    StoreBE32(info + 80, uint32_t(name));
+    const float numbers[4]{2, 5, 1, 5};
+    for (int i = 0; i < 4; i++)
+        StoreBE32(info + 84 + 4 * i, Bits(numbers[i]));
+    StoreBE8(info + 108, uint8_t(LoadBE8(info + 108) | 0x20));
+    return reacts;
 }
 
 uint32_t cott::projectiles::LockCount()

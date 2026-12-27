@@ -5,13 +5,14 @@ from PySide6.QtCore import Qt, QRect
 from PySide6.QtGui import QPainter, QColor, QLinearGradient
 from PySide6.QtWidgets import (QApplication,QWidget,QHBoxLayout,QFormLayout,QSpinBox,QDoubleSpinBox,
     QLabel,QPushButton,QComboBox,QCheckBox,QColorDialog,QScrollArea,QListWidget,QLineEdit)
-from cotlib import customtitan as ct, actiontracks as tracks, roll, titanparts, titansfx, titanvoice
+from cotlib import blocking, customtitan as ct, actiontracks as tracks, roll, titanparts, titansfx, titanvoice
 from . import titanpreview
 
 COLORS = {"Animation":"#75b6ff","Hitbox":"#ffaf62","Projectile":"#8edbd9",
           "Beam":"#fc8caa","Ground Trail":"#b3d674","Ground Radius":"#d9c56b","Growing AoE":"#f2a15a",
-          "Flamethrower":"#ff6b4a","VFX":"#c3a2ff","Move":"#6be07a","Sound":"#ffd166","Roll":"#ff9ecf"}
-RESIZABLE = ("Animation","VFX","Move","Flamethrower","Beam","Hitbox","Roll")
+          "Flamethrower":"#ff6b4a","VFX":"#c3a2ff","Move":"#6be07a","Sound":"#ffd166",
+          tracks.ARMOR:"#e8eef2","Roll":"#ff9ecf"}
+RESIZABLE = ("Animation","VFX","Move","Flamethrower","Beam","Hitbox","Roll",tracks.ARMOR)
 FLOOR = ("Ground Trail","Ground Radius")
 
 
@@ -342,6 +343,7 @@ class Timeline(QWidget):
         self.effects = self.cfg["effects"][action]
         self.moves = tracks.moves(self.cfg,action)
         self.sounds = tracks.sounds(self.cfg,action)
+        self.armor = tracks.armor(self.cfg,action)
         set_value(self.length,self.frames/30)
         set_value(self.rows,self.cfg["timeline_rows"][action])
         self.resize_rows(self.rows.value())
@@ -416,7 +418,7 @@ class Timeline(QWidget):
         self.sync_clipboard()
         for w in (self.start,self.lane,self.selection):
             w.setEnabled(key is not None)
-        show = key is not None and tracks.kind(key) in ("Animation","Beam","Hitbox","VFX","Move","Flamethrower","Roll")
+        show = key is not None and tracks.kind(key) in RESIZABLE
         self.span.setVisible(show)
         self.span_label.setVisible(show)
         if key and getattr(self,"speed_box",None) and tracks.kind(key)=="Animation":
@@ -598,6 +600,9 @@ class Timeline(QWidget):
         elif kind=="Sound":
             key = dict(mode="Sound",sound=dict(layer=["big_attack_whoosh","big_attack_whoosh"]))
             self.sounds.append(key)
+        elif kind==tracks.ARMOR:
+            key = dict(mode=tracks.ARMOR,active=min(15,self.frames-start))
+            self.armor.append(key)
         else:
             key = ct.special_key(self.cfg,kind)
             key["active"] = min(self.frames-start,key["active"])
@@ -665,7 +670,7 @@ class Timeline(QWidget):
                              "a tap has none. Move it with Bone and Position (X/Y/Z).")
 
     def remove(self):
-        for bank in (self.animations,self.attacks,self.effects,self.moves,self.sounds):
+        for bank in (self.animations,self.attacks,self.effects,self.moves,self.sounds,self.armor):
             for i,k in enumerate(bank):
                 if k is self.key:
                     bank.pop(i)
@@ -766,6 +771,14 @@ class Timeline(QWidget):
             return
         if kind=="Sound":
             self.sound_controls(f,k)
+            return
+        if kind==tracks.ARMOR:
+            note = QLabel("While this key lasts nothing interrupts the titan: no flinch, stumble, knockover, throw, "
+                          "freeze or stun. Hits still take health, and it can still die. If its last star goes "
+                          "meanwhile, it is stunned as soon as the key ends. Works for the AI and with Crash riding."+
+                          (" From frame 0 on it also covers holding the button before the heavy." if self.action=="Heavy" else ""))
+            note.setWordWrap(True)
+            f.addRow(note)
             return
         if kind=="Projectile":
             select("Projectile","projectile",self.studio.projectiles,
@@ -1297,6 +1310,22 @@ class Timeline(QWidget):
                                   lambda i,fd=field:put(**{fd:None if i==0 else i==1})))
         note("Bouncy / Don't slide downhill / Falls: this shot's own physics, over its projectile's settings "
              "(Titan Maker > the projectile).")
+        strength = spin(c["strength"],0,ct.MAX_SHOT_STRENGTH,lambda v:(put(strength=v),show()))
+        strength.setToolTip("Every hit in the game has a strength, and a guard stops hits up to its own number. This only "
+                            "decides what stops the shot, not how the victim reacts: that is the Knockback below."
+                            f"\n\nAttack strengths in the game:\n{blocking.table()}")
+        through = QLabel()
+        through.setWordWrap(True)
+        def show():
+            value = ct.shot_strength(k)
+            strength.setSpecialValueText(f"Automatic ({ct.shot_strength(dict(k,strength=0))})")
+            through.setText(("Gets through the guard of " if value>blocking.GUARD else "Stopped by the guard of ")+
+                            "ordinary titans (65)"+("." if value<=blocking.GUARD else
+                            ", but not of the strongest bosses (85)." if value<=blocking.TOP_GUARD else " and of every boss (85)."))
+        show()
+        f.addRow("Strength",strength)
+        f.addRow(through)
+        self.hit_controls(f,k,("Stun","Freeze","Poison"),show)
 
     def volume_controls(self,f,k,kind):
         volume = k["volume"]
@@ -1327,31 +1356,38 @@ class Timeline(QWidget):
             radius = spin(volume["radius"],.01,50,lambda v:edit(radius=v),.05,3)
             f.addRow("Start radius" if kind=="Flamethrower" else "Radius",radius)
         f.addRow("Damage",spin(int(volume["damage"]),0,999,lambda v:edit(damage=v)))
+        self.hit_controls(f,volume,("Stun","Freeze") if trail or kind=="Growing AoE" else ("Stun","Freeze","Poison"))
+
+    def hit_controls(self,f,target,on_hit,changed=None):
+        """On hit and Knockback of a damage volume or a Projectile key (target: the one that holds the settings)."""
         launch = QWidget()
         clash = QLabel()
         clash.setWordWrap(True)
         def update():
-            chosen = [s for s in ct.REACTIONS if s in volume["statuses"]]
+            chosen = [s for s in ct.REACTIONS if s in target.setdefault("statuses",[])]
             launch.setVisible("Launch" in chosen)
             clash.setText(f"One reaction per hit: {chosen[0]} is used "
                           "(Freeze › Stun › Launch › Knockover › Stumble)." if len(chosen)>1 else "")
             clash.setVisible(len(chosen)>1)
         def status(name,on):
-            selected = set(volume["statuses"])
+            selected = set(target.setdefault("statuses",[]))
             (selected.add if on else selected.discard)(name)
-            edit(statuses=[s for s in ct.STATUSES if s in selected])
+            target["statuses"] = [s for s in ct.STATUSES if s in selected]
+            self.stay()
             update()
+            if changed:
+                changed()
         def boxes(names):
-            return row(*(check(s,s in volume["statuses"],lambda on,n=s:status(n,on)) for s in names))
-        f.addRow("On hit",boxes(("Stun","Freeze") if trail or kind=="Growing AoE" else ("Stun","Freeze","Poison")))
+            return row(*(check(s,s in target.setdefault("statuses",[]),lambda on,n=s:status(n,on)) for s in names))
+        f.addRow("On hit",boxes(on_hit))
         f.addRow("Knockback",boxes(("Stumble","Knockover","Launch")))
         # Launch settings: power and direction of the throw (Uka Uka's primary = 30, 0°, 45°).
         settings = QFormLayout(launch)
         settings.setContentsMargins(0,0,0,0)
         def launch_value(field,value):
-            volume["launch"] = {**ct.LAUNCH,**volume.get("launch",{}),field:value}
+            target["launch"] = {**ct.LAUNCH,**target.get("launch",{}),field:value}
             self.stay()
-        current = {**ct.LAUNCH,**volume.get("launch",{})}
+        current = {**ct.LAUNCH,**target.get("launch",{})}
         for label,field,low,high,step,suffix in (("Launch power","power",1,200,1,""),
                                                  ("Launch direction","angle",-180,180,5.,"°"),
                                                  ("Launch up angle","up",0,90,5.,"°")):
@@ -1394,7 +1430,7 @@ class Timeline(QWidget):
         if kind=="Sound":
             # The sound's length (its first clip), so overlapping sounds are easy to see.
             return max(3,min(self.frames,round(self.sound_seconds(k["sound"])*30)))
-        return k["active"] if kind in ("Hitbox","Beam","Animation","VFX","Move","Flamethrower","Roll") else 1
+        return k["active"] if kind in RESIZABLE else 1
 
     def covers(self,k,frame):
         return k["frame"]<=frame<k["frame"]+self.extent(k)

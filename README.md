@@ -257,6 +257,8 @@ Titan gameplay uses the **Fall** clip, not a jump.
   the bone decides whether he goes round with it or stays upright. Copy from Mounts takes the bone, position and rotation of
   his normal seat. Automatic goes back to the start.
 - **Hitboxes** (what an attack hits) are Hitbox keys on the attack timelines: spheres on bones, drawn as orange rings.
+- **Anti-Interrupt** keys (Combo, Heavy, Special and Guard attack timelines): while one lasts, no hit interrupts the titan, whether
+  the AI or Crash controls it. Hits still take health. If its stars run out meanwhile, it is stunned once the key ends.
 - **Tutorial** fills the native tutorial screen. Edit the titan, combo and special names and insert West
   and North into the instruction text. Open the tutorial with Back while riding. The game supplies the
   controller icons. Keep the text short enough for the native layout.
@@ -309,6 +311,11 @@ Titan gameplay uses the **Fall** clip, not a jump.
   - **Gravity** + **Gravity strength** (units/s², 20 by default), **Air drag** (slows it down over time).
   - **Speed** (units/s; *Game default* keeps the game's own launch speed, about 16).
   - **Shot delay**: the shot appears and hangs in place for that long, then flies (aiming as it is released).
+  - **Strength**: what can stop the shot. A guard stops everything up to its own number: 65 for ordinary titans, 75 to 85 for
+    the biggest ones, the *Guard block value* for yours. *Automatic* is 20, 40 with Stumble, 76 with Knockover or Launch. It
+    doesn't change how the victim reacts.
+  - **On hit** (Stun, Freeze, Poison) and **Knockback** (Stumble, Knockover, Launch with power, direction and up angle): the same
+    as on a hitbox. A ridden titan isn't launched, it is knocked over and throws Crash off.
   A key with none of these set fires exactly like before (the game's own aimed shot). Hits, and stopping on the
   floor or a wall, stay the game's. Size is set per projectile, not per shot (**New projectile…** > **Size**): the
   game ignores scaling a flying projectile, so growing over time isn't possible.

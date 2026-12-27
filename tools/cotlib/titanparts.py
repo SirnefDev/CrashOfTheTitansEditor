@@ -458,6 +458,9 @@ def jump_clip(crash,preset):
         offset[2] += start_z*(1-approach)
         if frame>=45:
             offset[1] = max(0,offset[1])
+        # He lands at about frame 52. What the clip still moves after that is Spike's own back under him: on another
+        # titan he floated up to 0.8 units off his seat until the last frame, for seconds in the slow-motion jack.
+        offset *= 1-np.clip((frame-46)/6,0,1)
         pose[2,:3,3] += crash.seats[seated]+offset-pose[pelvis,:3,3]
         local[2] = inv@pose[2]
         blend = np.clip((frame-77)/10,0,1)

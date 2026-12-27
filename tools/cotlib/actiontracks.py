@@ -23,6 +23,26 @@ def moves(cfg,action):
     return cfg.setdefault("move_keys",{}).setdefault(action,[])
 
 
+ARMOR = "Anti-Interrupt"
+
+
+def armor(cfg,action):
+    """Anti-Interrupt keys: hits still take health, but nothing interrupts the titan's attack while one lasts. A bank of
+    their own: attack_events decide when an attack may end, and these must not change its timing."""
+    return cfg.setdefault("armor_keys",{}).setdefault(action,[])
+
+
+def armored(cfg,action):
+    """[(first frame, end)] of the action's Anti-Interrupt keys, touching ones joined."""
+    out = []
+    for a,b in sorted((k["frame"],k["frame"]+k["active"]) for k in cfg.get("armor_keys",{}).get(action,[])):
+        if out and a<=out[-1][1]:
+            out[-1] = out[-1][0],max(b,out[-1][1])
+        else:
+            out.append((a,b))
+    return out
+
+
 def ease(key,u):
     u = np.clip(u,0.,1.)
     profile = key.get("profile")
@@ -107,7 +127,8 @@ def emission(times,rates,length):
 
 GUARD = "Guard"
 # Per-action banks a timeline owns (combo steps, Heavy, Special, Guard).
-BANKS = ("effects","timeline_frames","animation_keys","attack_events","timeline_rows","move_keys","sound_keys")
+BANKS = ("effects","timeline_frames","animation_keys","attack_events","timeline_rows","move_keys","sound_keys",
+         "armor_keys")
 
 
 def actions(cfg):
@@ -157,7 +178,7 @@ def migrate_guard(cfg,model=None):
     frames = ct.duration(cfg,"Swipe 1")
     cfg["timeline_frames"][GUARD] = frames
     cfg["actions"][GUARD] = cfg["combo"][0]["clip"]
-    for bank in ("effects","attack_events","move_keys","sound_keys"):
+    for bank in ("effects","attack_events","move_keys","sound_keys","armor_keys"):
         cfg.setdefault(bank,{}).setdefault(GUARD,[])
     cfg.setdefault("timeline_rows",{}).setdefault(GUARD,3)
     cfg["guard_seed"] = "swipe"
@@ -176,7 +197,7 @@ def migrate_guard(cfg,model=None):
 
 def keys_of(cfg,action):
     return (attacks(cfg,action)+cfg["effects"].get(action,[])+cfg.get("move_keys",{}).get(action,[])+
-            cfg.get("sound_keys",{}).get(action,[]))
+            cfg.get("sound_keys",{}).get(action,[])+cfg.get("armor_keys",{}).get(action,[]))
 
 
 def attacks(cfg,action):
@@ -192,7 +213,7 @@ def sounds(cfg,action):
 
 def keys(cfg,action):
     return (cfg["animation_keys"][action]+attacks(cfg,action)+cfg["effects"][action]+moves(cfg,action)+
-            sounds(cfg,action))
+            sounds(cfg,action)+armor(cfg,action))
 
 
 def kind(key):
@@ -251,6 +272,8 @@ def validate(cfg,action,frames):
             raise ValueError(f"Keep the effect inside the {action} timeline.")
         if kind(e)=="Move" and not 1<=e["active"]<=frames-e["frame"]:
             raise ValueError(f"Keep the move inside the {action} timeline.")
+        if kind(e)==ARMOR and not 1<=e["active"]<=frames-e["frame"]:
+            raise ValueError(f"Keep the {ARMOR} key inside the {action} timeline.")
         if kind(e)=="Animation":
             if e["active"]<1 or e["frame"]+e["active"]>frames:
                 raise ValueError(f"Shorten the animation in {action} or extend the timeline.")

@@ -20,6 +20,14 @@ REACTION_PARENT = {753:749,763:759,780:773,811:807,827:823,840:836,845:841,850:8
                    865:861,870:866,875:871,896:892,946:942}
 SHARED = {i for ids in REACTIONS.values() for i in ids} - set(REACTION_PARENT.values())
 SHARED.update(TURN_NODES,BOUNCE_NODES)
+# Blocks every Strong titan shares: an attack its guard stopped (nobody riding; ridden: titan by strength of the hit, Crash) and
+# using a lever or door (titan, Crash). A custom titan's package doesn't have the game's clips they name: the titan had no animation
+# and Crash sat where Spike's back is. Near the sea a death volume below the ground then killed the ridden titan (RESEARCH 68).
+BLOCKED = (145,146,147)
+RIDDEN_BLOCKED, RIDDEN_USE = (397,398,399,401), (712,713)
+# Crash on a titan that is hit (left, right, straight): with the titan's medium hit (994..996) and its light one (1017..1019).
+RIDER_HIT = {**dict.fromkeys((998,999,1000),"Heavy hit"), **dict.fromkeys((1021,1022,1023),"Light hit")}
+SHARED.update(BLOCKED,RIDDEN_BLOCKED,RIDDEN_USE,RIDER_HIT)
 
 
 BEAM_PHASE = 21000  # second StrongSpike / ExitWhenDone / CrashSpike triplet
